@@ -18,7 +18,7 @@ Changes in this fork:
 
 ### Version 1.2.0
 
-- **Direct3D 12 support.** Previously the layer only supported Direct3D 11 and turned itself off for Direct3D 12 games, so those games never offered quad views. It now supports Direct3D 12 apps (for example Assetto Corsa EVO) through D3D11On12 interop. The log shows `Using D3D12 via D3D11On12 interop` when this path is active.
+- **Direct3D 12 support.** Previously the layer only supported Direct3D 11 and turned itself off for Direct3D 12 games, so those games never offered quad views. It now supports Direct3D 12 apps through D3D11On12 interop. The log shows `Using D3D12 via D3D11On12 interop` when this path is active. Direct3D 11 apps work as before (tested with DCS World).
 - **Focus-area outline (debug).** New `debug_focus_border` setting that draws a green outline around the high-resolution focus area, so you can check its size and position in the headset. The value is the line thickness in pixels; `0` (the default) turns it off. For example, in `%LocalAppData%\Quad-Views-Foveated\settings.cfg`:
 
   ```

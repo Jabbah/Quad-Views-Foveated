@@ -21,11 +21,26 @@ jobs:
   build:
     runs-on: windows-latest
     environment: build-and-sign
+    permissions:
+      # Needed to create the GitHub release when a version tag is pushed.
+      contents: write
 
     steps:
     - name: Checkout project
       uses: actions/checkout@v4
     
+    - name: Check tag matches version.info
+      if: startsWith(github.ref, 'refs/tags/')
+      env:
+        TAG: ${{ github.ref_name }}
+      run: |
+        $v = Get-Content version.info | ConvertFrom-StringData
+        $expected = "$($v.major).$($v.minor).$($v.patch)"
+        if ($env:TAG -ne $expected) {
+          Write-Error "Tag '$env:TAG' does not match version.info ($expected). Bump the version before tagging."
+          exit 1
+        }
+
     - name: Checkout submodules
       working-directory: ${{env.GITHUB_WORKSPACE}}
       run: git submodule update --init
@@ -86,3 +101,15 @@ jobs:
         name: Symbols
         path: |
           bin/x64/Release/XR_APILAYER_MBUCCHIA_quad_views_foveated.pdb
+
+    - name: Create release
+      if: startsWith(github.ref, 'refs/tags/')
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        $msi = "Quad-Views-Foveated-$env:TAG.msi"
+        $pdb = "XR_APILAYER_MBUCCHIA_quad_views_foveated-$env:TAG.pdb"
+        Copy-Item installer/output/Quad-Views-Foveated.msi $msi
+        Copy-Item bin/x64/Release/XR_APILAYER_MBUCCHIA_quad_views_foveated.pdb $pdb
+        gh release create $env:TAG $msi $pdb --title $env:TAG --generate-notes --verify-tag
