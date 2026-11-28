@@ -64,6 +64,8 @@ namespace openxr_api_layer {
         alignas(4) bool ignoreAlpha;
         alignas(4) bool isUnpremultipliedAlpha;
         alignas(4) bool debugFocusView;
+        alignas(4) float debugFocusBorder; // Border thickness in pixels (0 = off).
+        alignas(4) float padding[3];        // Constant buffers must be a multiple of 16 bytes.
     };
 
     struct SharpeningCSConstants {
@@ -141,6 +143,8 @@ namespace openxr_api_layer {
                     m_requestedDepthSubmission = true;
                 } else if (ext == XR_KHR_D3D11_ENABLE_EXTENSION_NAME) {
                     m_requestedD3D11 = true;
+                } else if (ext == XR_KHR_D3D12_ENABLE_EXTENSION_NAME) {
+                    m_requestedD3D12 = true;
                 }
             }
 
@@ -148,8 +152,8 @@ namespace openxr_api_layer {
                 m_requestedFoveatedRendering = false;
             }
 
-            // We only support D3D11 at the moment.
-            m_bypassApiLayer = !m_requestedD3D11;
+            // We support D3D11 natively, and D3D12 via D3D11On12 interop.
+            m_bypassApiLayer = !m_requestedD3D11 && !m_requestedD3D12;
             if (m_bypassApiLayer) {
                 Log(fmt::format("{} layer will be bypassed\n", LayerName));
                 return XR_SUCCESS;
@@ -669,6 +673,13 @@ namespace openxr_api_layer {
                             initializeDeviceContext(d3dBindings->device);
                             m_isSupportedGraphicsApi = true;
                             break;
+                        } else if (m_requestedD3D12 && entry->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) {
+                            const XrGraphicsBindingD3D12KHR* d3dBindings =
+                                reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(entry);
+                            initializeDeviceContextD3D12(d3dBindings->device, d3dBindings->queue);
+                            m_isSupportedGraphicsApi = true;
+                            Log("Using D3D12 via D3D11On12 interop\n");
+                            break;
                         }
                         entry = entry->next;
                     }
@@ -715,6 +726,16 @@ namespace openxr_api_layer {
                 m_asyncWaitPromise = {};
             }
 
+            if (isSessionHandled(session) && m_d3d11On12Device) {
+                std::unique_lock lock(m_swapchainsMutex);
+                for (auto& [handle, entry] : m_swapchains) {
+                    releaseD3D11On12Wrappers(entry);
+                }
+                if (m_renderContext) {
+                    m_renderContext->Flush();
+                }
+            }
+
             const XrResult result = OpenXrApi::xrDestroySession(session);
 
             if (XR_SUCCEEDED(result)) {
@@ -741,6 +762,9 @@ namespace openxr_api_layer {
 
                     m_applicationDevice.Reset();
                     m_renderContext.Reset();
+                    m_d3d11On12Device.Reset();
+                    m_d3d12Queue.Reset();
+                    m_d3d12Device.Reset();
 
                     m_gazeSpaces.clear();
                     m_swapchains.clear();
@@ -1133,6 +1157,15 @@ namespace openxr_api_layer {
                 }
             }
 
+            if (m_d3d11On12Device) {
+                std::unique_lock lock(m_swapchainsMutex);
+                auto it = m_swapchains.find(swapchain);
+                if (it != m_swapchains.end()) {
+                    releaseD3D11On12Wrappers(it->second);
+                    m_renderContext->Flush();
+                }
+            }
+
             const XrResult result = OpenXrApi::xrDestroySwapchain(swapchain);
 
             if (XR_SUCCEEDED(result)) {
@@ -1474,21 +1507,25 @@ namespace openxr_api_layer {
                 if (m_useQuadViews || m_useFovTangent) {
                     // Save the application context state.
                     ComPtr<ID3DDeviceContextState> applicationContextState;
-                    {
+                    if (m_layerContextState) {
                         TraceLocalActivity(local);
                         TraceLoggingWriteStart(local, "xrEndFrame_SwapDeviceContextState");
                         m_renderContext->SwapDeviceContextState(m_layerContextState.Get(),
                                                                 applicationContextState.ReleaseAndGetAddressOf());
                         m_renderContext->ClearState();
                         TraceLoggingWriteStop(local, "xrEndFrame_SwapDeviceContextState");
+                    } else {
+                        m_renderContext->ClearState();
                     }
 
                     // Restore the application context state upon leaving this scope.
                     auto scopeGuard = MakeScopeGuard([&] {
-                        TraceLocalActivity(local);
-                        TraceLoggingWriteStart(local, "xrEndFrame_SwapDeviceContextState");
-                        m_renderContext->SwapDeviceContextState(applicationContextState.Get(), nullptr);
-                        TraceLoggingWriteStop(local, "xrEndFrame_SwapDeviceContextState");
+                        if (m_layerContextState) {
+                            TraceLocalActivity(local);
+                            TraceLoggingWriteStart(local, "xrEndFrame_SwapDeviceContextState");
+                            m_renderContext->SwapDeviceContextState(applicationContextState.Get(), nullptr);
+                            TraceLoggingWriteStop(local, "xrEndFrame_SwapDeviceContextState");
+                        }
                     });
 
                     std::set<XrSwapchain> swapchainsToRelease;
@@ -2037,7 +2074,20 @@ namespace openxr_api_layer {
 
             std::vector<ID3D11Texture2D*> images;
             std::vector<ID3D11Texture2D*> fullFovSwapchainImages[xr::StereoView::Count];
+
+            // D3D12 only: D3D11On12 wrappers owning the textures referenced above.
+            std::vector<ComPtr<ID3D11Texture2D>> wrappedImages;
+            std::vector<ComPtr<ID3D11Texture2D>> wrappedFullFovSwapchainImages[xr::StereoView::Count];
         };
+
+        void releaseD3D11On12Wrappers(Swapchain& entry) {
+            entry.images.clear();
+            entry.wrappedImages.clear();
+            for (uint32_t i = 0; i < xr::StereoView::Count; i++) {
+                entry.fullFovSwapchainImages[i].clear();
+                entry.wrappedFullFovSwapchainImages[i].clear();
+            }
+        }
 
         void initializeEyeTrackingFB(XrSession session) {
             XrEyeTrackerCreateInfoFB createInfo{XR_TYPE_EYE_TRACKER_CREATE_INFO_FB};
@@ -2226,6 +2276,8 @@ namespace openxr_api_layer {
             }
 
             const auto populateSwapchainImagesCache = [&](std::vector<ID3D11Texture2D*>& images,
+                                                          std::vector<ComPtr<ID3D11Texture2D>>& wrappedImages,
+                                                          XrSwapchainUsageFlags usageFlags,
                                                           XrSwapchain swapchain) {
                 if (!images.empty()) {
                     return;
@@ -2236,6 +2288,46 @@ namespace openxr_api_layer {
                     local, "xrEndFrame_GatherInputOutput_PopulateImagesCache", TLXArg(swapchain, "Swapchain"));
                 uint32_t count;
                 CHECK_XRCMD(OpenXrApi::xrEnumerateSwapchainImages(swapchain, 0, &count, nullptr));
+
+                if (m_d3d11On12Device) {
+                    std::vector<XrSwapchainImageD3D12KHR> d3d12Images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+                    CHECK_XRCMD(OpenXrApi::xrEnumerateSwapchainImages(
+                        swapchain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(d3d12Images.data())));
+
+                    // Per XR_KHR_D3D12_enable, images are handed back and forth in these states.
+                    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    D3D11_RESOURCE_FLAGS flags{};
+                    if (usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) {
+                        flags.BindFlags |= D3D11_BIND_RENDER_TARGET;
+                    } else if (usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                        state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                        flags.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+                    } else if (usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) {
+                        state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    }
+                    if (usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) {
+                        flags.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+                    }
+                    if (usageFlags & XR_SWAPCHAIN_USAGE_SAMPLED_BIT) {
+                        flags.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+                    }
+
+                    for (uint32_t i = 0; i < count; i++) {
+                        ComPtr<ID3D11Texture2D> wrapped;
+                        CHECK_HRCMD(m_d3d11On12Device->CreateWrappedResource(
+                            d3d12Images[i].texture, &flags, state, state, IID_PPV_ARGS(wrapped.ReleaseAndGetAddressOf())));
+                        TraceLoggingWriteTagged(local,
+                                                "xrEndFrame_GatherInputOutput_PopulateImagesCache",
+                                                TLArg(i, "Index"),
+                                                TLPArg(d3d12Images[i].texture, "D3D12Texture"),
+                                                TLPArg(wrapped.Get(), "Texture"));
+                        images.push_back(wrapped.Get());
+                        wrappedImages.push_back(std::move(wrapped));
+                    }
+                    TraceLoggingWriteStop(local, "xrEndFrame_GatherInputOutput_PopulateImagesCache");
+                    return;
+                }
+
                 std::vector<XrSwapchainImageD3D11KHR> d3d11Images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
                 CHECK_XRCMD(OpenXrApi::xrEnumerateSwapchainImages(
                     swapchain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(d3d11Images.data())));
@@ -2258,10 +2350,16 @@ namespace openxr_api_layer {
 
                 // Grab the input textures.
                 if (m_useQuadViews) {
-                    populateSwapchainImagesCache(swapchainForStereoView.images, stereoView.subImage.swapchain);
+                    populateSwapchainImagesCache(swapchainForStereoView.images,
+                                                 swapchainForStereoView.wrappedImages,
+                                                 swapchainForStereoView.createInfo.usageFlags,
+                                                 stereoView.subImage.swapchain);
                     sourceImage = swapchainForStereoView.images[swapchainForStereoView.lastReleasedIndex];
                 }
-                populateSwapchainImagesCache(swapchainForFocusView.images, focusView.subImage.swapchain);
+                populateSwapchainImagesCache(swapchainForFocusView.images,
+                                             swapchainForFocusView.wrappedImages,
+                                             swapchainForFocusView.createInfo.usageFlags,
+                                             focusView.subImage.swapchain);
                 sourceFocusImage = swapchainForFocusView.images[swapchainForFocusView.lastReleasedIndex];
 
                 // Grab the output texture.
@@ -2281,11 +2379,26 @@ namespace openxr_api_layer {
                         OpenXrApi::xrWaitSwapchainImage(swapchainForStereoView.fullFovSwapchain[viewIndex], &waitInfo));
 
                     populateSwapchainImagesCache(swapchainForStereoView.fullFovSwapchainImages[viewIndex],
+                                                 swapchainForStereoView.wrappedFullFovSwapchainImages[viewIndex],
+                                                 swapchainForStereoView.createInfo.usageFlags |
+                                                     XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT,
                                                  swapchainForStereoView.fullFovSwapchain[viewIndex]);
                     destinationImage = swapchainForStereoView.fullFovSwapchainImages[viewIndex][acquiredImageIndex];
                 }
 
                 TraceLoggingWriteStop(local, "xrEndFrame_GatherInputOutput");
+            }
+
+            std::vector<ID3D11Resource*> wrappedInUse;
+            if (m_d3d11On12Device) {
+                if (sourceImage) {
+                    wrappedInUse.push_back(sourceImage);
+                }
+                if (sourceFocusImage != sourceImage) {
+                    wrappedInUse.push_back(sourceFocusImage);
+                }
+                wrappedInUse.push_back(destinationImage);
+                m_d3d11On12Device->AcquireWrappedResources(wrappedInUse.data(), (UINT)wrappedInUse.size());
             }
 
             if (IsTraceEnabled()) {
@@ -2499,6 +2612,7 @@ namespace openxr_api_layer {
                 drawing.ignoreAlpha = ~(layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT);
                 drawing.isUnpremultipliedAlpha = layerFlags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                 drawing.debugFocusView = m_debugFocusView;
+                drawing.debugFocusBorder = m_useQuadViews ? m_debugFocusBorder : 0.f;
                 {
                     D3D11_MAPPED_SUBRESOURCE mappedResources;
                     CHECK_HRCMD(m_renderContext->Map(
@@ -2549,6 +2663,12 @@ namespace openxr_api_layer {
             {
                 TraceLocalActivity(local);
                 TraceLoggingWriteStart(local, "xrEndFrame_CommitOutput");
+                if (m_d3d11On12Device) {
+                    // Transition back and submit our work onto the application's D3D12 queue before handing the
+                    // output image back to the runtime.
+                    m_d3d11On12Device->ReleaseWrappedResources(wrappedInUse.data(), (UINT)wrappedInUse.size());
+                    m_renderContext->Flush();
+                }
                 CHECK_XRCMD(
                     OpenXrApi::xrReleaseSwapchainImage(swapchainForStereoView.fullFovSwapchain[viewIndex], nullptr));
                 TraceLoggingWriteStop(local, "xrEndFrame_CommitOutput");
@@ -2581,6 +2701,45 @@ namespace openxr_api_layer {
             {
                 XrGraphicsBindingD3D11KHR bindings{};
                 bindings.device = device;
+                std::shared_ptr<graphics::IGraphicsDevice> graphicsDevice =
+                    graphics::internal::wrapApplicationDevice(bindings);
+                for (uint32_t i = 0; i < std::size(m_appFrameGpuTimer); i++) {
+                    m_appFrameGpuTimer[i] = graphicsDevice->createTimer();
+                }
+                m_appFrameCpuTimer = general::createTimer();
+                m_appRenderCpuTimer = general::createTimer();
+            }
+        }
+
+        void initializeDeviceContextD3D12(ID3D12Device* device, ID3D12CommandQueue* queue) {
+            m_d3d12Device = device;
+            m_d3d12Queue = queue;
+
+            ComPtr<ID3D11Device> d3d11Device;
+            ComPtr<ID3D11DeviceContext> context;
+            IUnknown* queues[] = {queue};
+            CHECK_HRCMD(D3D11On12CreateDevice(device,
+                                              0,
+                                              nullptr,
+                                              0,
+                                              queues,
+                                              1,
+                                              0,
+                                              d3d11Device.ReleaseAndGetAddressOf(),
+                                              context.ReleaseAndGetAddressOf(),
+                                              nullptr));
+            CHECK_HRCMD(d3d11Device->QueryInterface(m_applicationDevice.ReleaseAndGetAddressOf()));
+            CHECK_HRCMD(d3d11Device->QueryInterface(m_d3d11On12Device.ReleaseAndGetAddressOf()));
+            CHECK_HRCMD(context->QueryInterface(m_renderContext.ReleaseAndGetAddressOf()));
+
+            // The D3D11On12 context is private to the layer: no need for context state switching.
+            m_layerContextState.Reset();
+
+            // For statistics.
+            {
+                XrGraphicsBindingD3D12KHR bindings{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
+                bindings.device = device;
+                bindings.queue = queue;
                 std::shared_ptr<graphics::IGraphicsDevice> graphicsDevice =
                     graphics::internal::wrapApplicationDevice(bindings);
                 for (uint32_t i = 0; i < std::size(m_appFrameGpuTimer); i++) {
@@ -2677,7 +2836,16 @@ namespace openxr_api_layer {
             }
 
             // For statistics.
-            {
+            if (m_d3d12Device) {
+                XrGraphicsBindingD3D12KHR bindings{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
+                bindings.device = m_d3d12Device.Get();
+                bindings.queue = m_d3d12Queue.Get();
+                std::shared_ptr<graphics::IGraphicsDevice> graphicsDevice =
+                    graphics::internal::wrapApplicationDevice(bindings);
+                for (uint32_t i = 0; i < std::size(m_compositionTimer); i++) {
+                    m_compositionTimer[i] = graphicsDevice->createTimer();
+                }
+            } else {
                 XrGraphicsBindingD3D11KHR bindings{};
                 bindings.device = device;
                 std::shared_ptr<graphics::IGraphicsDevice> graphicsDevice =
@@ -3018,6 +3186,9 @@ namespace openxr_api_layer {
                     } else if (name == "debug_focus_view") {
                         m_debugFocusView = std::stoi(value);
                         parsed = true;
+                    } else if (name == "debug_focus_border") {
+                        m_debugFocusBorder = std::stof(value);
+                        parsed = true;
                     } else if (name == "debug_eye_gaze") {
                         m_debugEyeGaze = std::stoi(value);
                         parsed = true;
@@ -3063,6 +3234,7 @@ namespace openxr_api_layer {
         bool m_requestedFoveatedRendering{false};
         bool m_requestedDepthSubmission{false};
         bool m_requestedD3D11{false};
+        bool m_requestedD3D12{false};
         bool m_useFovTangent{false};
         std::string m_runtimeName;
         XrSystemId m_systemId{XR_NULL_SYSTEM_ID};
@@ -3118,8 +3290,11 @@ namespace openxr_api_layer {
         bool m_needSyncActions{true};
         uint64_t m_framesElapsed{0};
 
-        ComPtr<ID3D11Device5> m_applicationDevice;
-        ComPtr<ID3D11DeviceContext4> m_renderContext;
+        ComPtr<ID3D11Device1> m_applicationDevice;
+        ComPtr<ID3D11DeviceContext1> m_renderContext;
+        ComPtr<ID3D12Device> m_d3d12Device;
+        ComPtr<ID3D12CommandQueue> m_d3d12Queue;
+        ComPtr<ID3D11On12Device> m_d3d11On12Device;
         ComPtr<ID3DDeviceContextState> m_layerContextState;
         ComPtr<ID3D11SamplerState> m_linearClampSampler;
         ComPtr<ID3D11RasterizerState> m_noDepthRasterizer;
@@ -3159,6 +3334,7 @@ namespace openxr_api_layer {
         bool m_loggedEyeTrackingWarning{false};
 
         bool m_debugFocusView{false};
+        float m_debugFocusBorder{0.f};
         bool m_debugEyeGaze{false};
         bool m_debugSimulateTracking{false};
         bool m_debugKeys{false};

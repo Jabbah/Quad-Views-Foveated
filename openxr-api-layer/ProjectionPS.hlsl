@@ -27,6 +27,7 @@ cbuffer ConstantBuffer : register(b0) {
     bool ignoreAlpha;
     bool isUnpremultipliedAlpha;
     bool debugFocusView;
+    float debugFocusBorder;
 };
 
 SamplerState sourceSampler : register(s0);
@@ -82,6 +83,15 @@ float4 main(in float4 position : SV_POSITION, in float2 texcoord : PROJ_COORD0, 
         color = color1 + color0 * (1 - color1.a);
     } else {
         color = color1;
+    }
+
+    // Debug: outline the focus area with a fixed-thickness (in output pixels) green rectangle.
+    if (debugFocusBorder > 0) {
+        float2 pixelsPerUv = max(fwidth(layer1TexCoord), 1e-6f);
+        float2 distToEdge = min(layer1TexCoord, 1 - layer1TexCoord) / pixelsPerUv;
+        if (isInside && min(distToEdge.x, distToEdge.y) < debugFocusBorder) {
+            color.rgb = float3(0, 1, 0);
+        }
     }
 
     return float4(color.rgb, color0.a);

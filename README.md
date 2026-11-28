@@ -10,11 +10,35 @@ This software enables OpenXR apps developed with [`XR_VARJO_quad_views`](https:/
 
 DISCLAIMER: This software is distributed as-is, without any warranties or conditions of any kind. Use at your own risks.
 
+## About this fork
+
+The original project by Matthieu Bucchianeri is no longer maintained. This fork is maintained by [Jabbah](https://github.com/Jabbah). Please report issues on [this fork's issue tracker](https://github.com/Jabbah/Quad-Views-Foveated/issues).
+
+Changes in this fork:
+
+### Version 1.2.0
+
+- **Direct3D 12 support.** Previously the layer only supported Direct3D 11 and turned itself off for Direct3D 12 games, so those games never offered quad views. It now supports Direct3D 12 apps (for example Assetto Corsa EVO) through D3D11On12 interop. The log shows `Using D3D12 via D3D11On12 interop` when this path is active.
+- **Focus-area outline (debug).** New `debug_focus_border` setting that draws a green outline around the high-resolution focus area, so you can check its size and position in the headset. The value is the line thickness in pixels; `0` (the default) turns it off. For example, in `%LocalAppData%\Quad-Views-Foveated\settings.cfg`:
+
+  ```
+  debug_focus_border=4
+  ```
+
+  This is useful together with these existing settings for fixed foveated rendering (when no eye tracker is available):
+  - `horizontal_fixed_section` and `vertical_fixed_section` set the size of the focus area.
+  - `horizontal_fixed_offset` is applied in opposite directions for each eye, so it works as a convergence adjustment. Negative values move both areas towards the nose.
+  - `vertical_fixed_offset` moves both areas up or down.
+
+  Settings are read when the game starts, so restart the game after changing them.
+
+Releases for this fork are on the [Releases page](https://github.com/Jabbah/Quad-Views-Foveated/releases). The [original wiki](https://github.com/mbucchia/Quad-Views-Foveated/wiki) still applies for everything else.
+
 # Details and instructions on the [the wiki](https://github.com/mbucchia/Quad-Views-Foveated/wiki)!
 
 ## Setup
 
-Download the latest version from the [Releases page](https://github.com/mbucchia/Quad-Views-Foveated/releases). Find the installer program under **Assets**, file `Quad-Views-Foveated-<version>.msi`.
+Download the latest version from the [Releases page](https://github.com/Jabbah/Quad-Views-Foveated/releases). Find the installer program under **Assets**, file `Quad-Views-Foveated-<version>.msi`.
 
 More information on the [the wiki](https://github.com/mbucchia/Quad-Views-Foveated/wiki)!
 
