@@ -70,6 +70,8 @@ using Microsoft::WRL::ComPtr;
 #endif
 #ifdef XR_USE_GRAPHICS_API_D3D12
 #include <d3d12.h>
+#include <d3d11on12.h>
+#pragma comment(lib, "d3d11.lib")
 #endif
 
 // OpenXR + Windows-specific definitions.
