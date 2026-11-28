@@ -55,6 +55,9 @@ jobs:
         Pop-Location
         
         # Finally, we may build the project.
+        # The 32-bit layer must be built first: the installer (built with x64) packages both.
+        devenv.com ${{env.SOLUTION_FILE_PATH}} /Build "${{env.BUILD_CONFIGURATION}}|Win32"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         devenv.com ${{env.SOLUTION_FILE_PATH}} /Build "${{env.BUILD_CONFIGURATION}}|x64"
 
     - name: Signing
