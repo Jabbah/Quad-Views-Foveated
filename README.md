@@ -12,7 +12,9 @@ DISCLAIMER: This software is distributed as-is, without any warranties or condit
 
 ## About this fork
 
-The original project by Matthieu Bucchianeri is no longer maintained. This fork continues it, with these changes:
+The original project by Matthieu Bucchianeri is no longer maintained. This fork is maintained by [Jabbah](https://github.com/Jabbah). Please report issues on [this fork's issue tracker](https://github.com/Jabbah/Quad-Views-Foveated/issues).
+
+Changes in this fork:
 
 ### Version 1.2.0
 
